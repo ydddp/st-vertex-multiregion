@@ -1,0 +1,10 @@
+{
+  "display_name": "Vertex AI 多地区",
+  "loading_order": 90,
+  "requires": [],
+  "optional": [],
+  "js": "frontend.js",
+  "author": "ydddp",
+  "version": "0.1.0",
+  "homePage": "https://github.com/ydddp/st-vertex-multiregion"
+}

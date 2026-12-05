@@ -1,0 +1,41 @@
+const regionList = document.getElementById('vertexai_region_suggestions');
+
+if (regionList) {
+    for (const [region, label] of [['us', 'US · United States'], ['eu', 'EU · European Union']]) {
+        if (![...regionList.options].some(option => option.value === region)) {
+            regionList.append(new Option(label, region));
+        }
+    }
+}
+
+const nativePath = '/api/backends/chat-completions/generate';
+const pluginPath = '/api/plugins/vertex-multiregion/generate';
+const originalFetch = window.fetch;
+
+// Keep SillyTavern's generation events, request headers, abort signal and response parsing.
+window.fetch = async function (input, init) {
+    const sameOrigin = typeof input === 'string' &&
+        (input === nativePath || input === location.origin + nativePath);
+
+    if (sameOrigin && init?.method?.toUpperCase() === 'POST' && typeof init.body === 'string') {
+        let body;
+        try {
+            body = JSON.parse(init.body);
+        } catch {
+            // Let SillyTavern handle malformed requests through its normal route.
+        }
+
+        const region = typeof body?.vertexai_region === 'string' && body.vertexai_region.trim().toLowerCase();
+        if (body?.chat_completion_source === 'vertexai' && (region === 'us' || region === 'eu')) {
+            const response = await originalFetch.call(this, pluginPath, init);
+            if (!response.headers.has('X-ST-Vertex-Multiregion') && (response.status === 404 || response.ok)) {
+                return Response.json({
+                    error: { message: 'Vertex AI 多地区服务端插件未加载。请在酒馆服务器安装插件，启用 enableServerPlugins 后重启。' },
+                }, { status: 503 });
+            }
+            return response;
+        }
+    }
+
+    return originalFetch.call(this, input, init);
+};
