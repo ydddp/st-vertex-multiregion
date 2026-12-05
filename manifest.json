@@ -3,8 +3,8 @@
   "loading_order": 90,
   "requires": [],
   "optional": [],
-  "js": "frontend.js",
+  "js": "frontend.js?v=0.2.1",
   "author": "ydddp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "homePage": "https://github.com/ydddp/st-vertex-multiregion"
 }

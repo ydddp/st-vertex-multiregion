@@ -7,9 +7,16 @@ if (regionList) {
         ['eu', 'EU · European Union'],
     ];
     for (const [region, label] of options) {
-        if (![...regionList.options].some(option => option.value === region)) {
-            regionList.append(new Option(label, region));
+        if ([...regionList.options].some(option => option.value === region)) continue;
+        const option = new Option(label, region);
+        if (region === 'auto') {
+            const global = [...regionList.options].find(item => item.value === 'global');
+            if (global) {
+                global.after(option);
+                continue;
+            }
         }
+        regionList.append(option);
     }
 }
 
