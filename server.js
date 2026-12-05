@@ -6,9 +6,12 @@ import { readSecret, SECRET_KEYS } from '../../src/endpoints/secrets.js';
 import { buildGeminiBody, parseGeminiReply } from './gemini.js';
 
 const hosts = new Map([
+    ['global', 'aiplatform.googleapis.com'],
     ['us', 'aiplatform.us.rep.googleapis.com'],
     ['eu', 'aiplatform.eu.rep.googleapis.com'],
 ]);
+const autoRegions = ['global', 'us', 'eu'];
+const maxRememberedRoutes = 1000;
 
 export const info = {
     id: 'vertex-multiregion',
@@ -18,6 +21,15 @@ export const info = {
 
 function errorResponse(response, status, message) {
     return response.status(status).json({ error: { message } });
+}
+
+async function readUpstreamError(upstream, signal) {
+    const data = await upstream.json().catch(() => null);
+    signal.throwIfAborted();
+    const message = data?.error?.message;
+    return typeof message === 'string' && message
+        ? message
+        : `Vertex AI returned HTTP ${upstream.status}.`;
 }
 
 async function authenticate(serviceAccount, signal) {
@@ -42,6 +54,8 @@ async function authenticate(serviceAccount, signal) {
 }
 
 export function init(router) {
+    const lastSuccessfulRegion = new Map();
+
     router.post('/generate', async (request, response) => {
         response.setHeader('X-ST-Vertex-Multiregion', '1');
         if (!request.user?.directories) {
@@ -50,12 +64,11 @@ export function init(router) {
 
         const body = request.body;
         const region = typeof body?.vertexai_region === 'string' && body.vertexai_region.trim().toLowerCase();
-        const host = hosts.get(region);
-        if (body?.chat_completion_source !== 'vertexai' || !host) {
-            return errorResponse(response, 400, 'This route requires Google Vertex AI with region us or eu.');
+        if (body?.chat_completion_source !== 'vertexai' || !['auto', 'us', 'eu'].includes(region)) {
+            return errorResponse(response, 400, 'This route requires Google Vertex AI with region auto, us, or eu.');
         }
         if (body.vertexai_auth_mode !== 'full' || body.reverse_proxy) {
-            return errorResponse(response, 400, 'Vertex AI us/eu requires Full (Service Account) mode and an empty Reverse Proxy URL.');
+            return errorResponse(response, 400, 'Vertex AI auto/us/eu requires Full (Service Account) mode and an empty Reverse Proxy URL.');
         }
         if (typeof body.model !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(body.model) ||
             !Array.isArray(body.messages)) {
@@ -63,7 +76,9 @@ export function init(router) {
         }
 
         const controller = new AbortController();
-        response.once('close', () => controller.abort());
+        response.once('close', () => {
+            if (!response.writableFinished) controller.abort();
+        });
         const { signal } = controller;
 
         let payload;
@@ -98,25 +113,53 @@ export function init(router) {
 
         const stream = Boolean(body.stream);
         const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
-        const url = `https://${host}/v1/projects/${encodeURIComponent(projectId)}/locations/${region}/publishers/google/models/${body.model}:${action}`;
+        const routeKey = region === 'auto'
+            ? JSON.stringify([request.user.directories.root, projectId, serviceAccount.client_email, body.model])
+            : null;
+        const start = autoRegions.indexOf(lastSuccessfulRegion.get(routeKey) ?? 'global');
+        const regions = routeKey
+            ? [...autoRegions.slice(start), ...autoRegions.slice(0, start)]
+            : [region];
+        const init = {
+            method: 'POST',
+            redirect: 'error',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify(payload),
+            signal,
+        };
 
         try {
-            const upstream = await fetch(url, {
-                method: 'POST',
-                redirect: 'error',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${token}`,
-                },
-                body: JSON.stringify(payload),
-                signal,
-            });
+            let upstream;
+            let first429;
+            const attempted = [];
+            for (const location of regions) {
+                signal.throwIfAborted();
+                const url = `https://${hosts.get(location)}/v1/projects/${encodeURIComponent(projectId)}/locations/${location}/publishers/google/models/${body.model}:${action}`;
+                attempted.push(location);
+                response.setHeader('X-ST-Vertex-Regions', attempted.join('>'));
+                upstream = await fetch(url, init);
+
+                if (first429 !== undefined && (upstream.status === 400 || upstream.status === 404)) {
+                    upstream.body?.destroy();
+                    return errorResponse(response, 429, first429);
+                }
+                if (upstream.status !== 429 || attempted.length === regions.length) {
+                    break;
+                }
+                if (first429 === undefined) {
+                    first429 = await readUpstreamError(upstream, signal);
+                } else {
+                    upstream.body?.destroy();
+                }
+            }
 
             if (!upstream.ok) {
-                const data = await upstream.json().catch(() => null);
                 // A 401 on the same-origin route can clear the browser's HTTP Basic credentials.
                 const status = upstream.status === 401 ? 400 : upstream.status;
-                return errorResponse(response, status, data?.error?.message || `Vertex AI returned HTTP ${upstream.status}.`);
+                return errorResponse(response, status, await readUpstreamError(upstream, signal));
             }
 
             if (stream) {
@@ -124,9 +167,19 @@ export function init(router) {
                 response.setHeader('Cache-Control', 'no-cache, no-transform');
                 response.flushHeaders();
                 await pipeline(upstream.body, response, { signal });
-                return;
+            } else {
+                const reply = parseGeminiReply(await upstream.json());
+                if (reply.error) return response.json(reply);
+                response.json(reply);
             }
-            return response.json(parseGeminiReply(await upstream.json()));
+
+            if (routeKey && !signal.aborted) {
+                lastSuccessfulRegion.delete(routeKey);
+                lastSuccessfulRegion.set(routeKey, attempted.at(-1));
+                if (lastSuccessfulRegion.size > maxRememberedRoutes) {
+                    lastSuccessfulRegion.delete(lastSuccessfulRegion.keys().next().value);
+                }
+            }
         } catch {
             if (!signal.aborted && !response.headersSent) {
                 return errorResponse(response, 502, 'Could not complete the request to the Vertex AI multi-region endpoint.');

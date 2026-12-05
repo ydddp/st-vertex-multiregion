@@ -1,7 +1,12 @@
 const regionList = document.getElementById('vertexai_region_suggestions');
 
 if (regionList) {
-    for (const [region, label] of [['us', 'US · United States'], ['eu', 'EU · European Union']]) {
+    const options = [
+        ['auto', '自动 · 遇到 429 循环切换地区'],
+        ['us', 'US · United States'],
+        ['eu', 'EU · European Union'],
+    ];
+    for (const [region, label] of options) {
         if (![...regionList.options].some(option => option.value === region)) {
             regionList.append(new Option(label, region));
         }
@@ -10,6 +15,7 @@ if (regionList) {
 
 const nativePath = '/api/backends/chat-completions/generate';
 const pluginPath = '/api/plugins/vertex-multiregion/generate';
+const pluginRegions = new Set(['auto', 'us', 'eu']);
 const originalFetch = window.fetch;
 
 // Keep SillyTavern's generation events, request headers, abort signal and response parsing.
@@ -26,7 +32,7 @@ window.fetch = async function (input, init) {
         }
 
         const region = typeof body?.vertexai_region === 'string' && body.vertexai_region.trim().toLowerCase();
-        if (body?.chat_completion_source === 'vertexai' && (region === 'us' || region === 'eu')) {
+        if (body?.chat_completion_source === 'vertexai' && pluginRegions.has(region)) {
             const response = await originalFetch.call(this, pluginPath, init);
             if (!response.headers.has('X-ST-Vertex-Multiregion') && (response.status === 404 || response.ok)) {
                 return Response.json({
